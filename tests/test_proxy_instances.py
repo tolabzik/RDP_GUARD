@@ -147,7 +147,43 @@ def test_list_and_doctor_identify_each_instance_without_secrets(tmp_path, monkey
     assert 'PRIVATE KEY' not in result and 'client_sha256' not in result
     result = setup.doctor(second.runner, instance='accounting')
     assert result['checks']['configured_scope_found'] and result['service'] == item.unit
+    assert 'npm_error' not in result['checks']
+    assert result['recovery']['automatic']
     assert not result['enforcement_allowed']
+    path = item.config / 'config.json'
+    cfg = json.loads(path.read_text())
+    cfg['npm_stream_id'] = 'npm-999-45452'
+    path.write_text(json.dumps(cfg))
+    checks = setup.doctor(second.runner, instance='accounting')['checks']
+    assert checks['npm_error'] and not checks['configured_scope_found'] and not checks['pid_namespace_matches']
+
+
+def test_named_recovery_and_one_time_legacy_pin(tmp_path, monkeypatch):
+    from rdp_guard.proxy_recovery import select_stream
+    _, second, item = nodes(tmp_path, monkeypatch)
+    streams = setup.discover_streams(second.runner)
+    cfg = json.loads((item.config / 'config.json').read_text())
+    assert cfg['stream_id'] == cfg['backend_id'] == 'accounting'
+    selected = select_stream(cfg, streams)
+    assert selected.container_port == 45452
+    restarted = replace(selected, namespace='pid:[3333]', container_id='b' * 64)
+    assert select_stream(cfg, [restarted]) == restarted
+    changed = replace(selected, config_path=selected.config_path.with_name('999.conf'))
+    with pytest.raises(setup.SetupError):
+        select_stream(cfg, [changed])
+    numeric = cfg.pop('npm_stream_id')
+    with pytest.raises(setup.SetupError):
+        select_stream(cfg, [restarted], pin_legacy=True)
+    with pytest.raises(setup.SetupError):
+        select_stream(cfg, [selected, changed], pin_legacy=True)
+    assert select_stream(cfg, streams) == selected
+    pin = item.state / 'npm-stream-id'
+    assert not pin.exists()  # doctor is read-only
+    assert select_stream(cfg, streams, pin_legacy=True) == selected
+    assert pin.read_text() == numeric
+    assert select_stream(cfg, [restarted]) == restarted
+    with pytest.raises(setup.SetupError):
+        select_stream(cfg, [changed], pin_legacy=True)
 
 
 def test_named_first_install_needs_no_legacy_config_or_rotation_file(tmp_path, monkeypatch):

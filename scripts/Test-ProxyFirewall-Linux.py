@@ -251,7 +251,7 @@ def acceptance(lab):
     now = time.time()
     desired = [ProxyBan(CLIENT, now + 30), ProxyBan(TRUSTED_CLIENT, now + 30)]
     assert_whitelist_plan(build_plan(config, desired, now=now))
-    result = firewall.sync(desired, mode="enforce", now=now)
+    result = firewall.sync(desired, mode="enforce", now=now, reconcile_leases=True)
     assert_applied_clients(result, {CLIENT})
     before = lab.counted_packets("inet", config.table_name)
     nat_before = lab.counted_packets("ip", NAT_TABLE)
@@ -267,6 +267,16 @@ def acceptance(lab):
     lab.expect("other_destination_port_remains_allowed", True, port=OTHER_PORT)
     lab.expect("trusted_client_remains_allowed", True, TRUSTED_CLIENT)
     lab.expect("tcp_only_policy_does_not_block_udp", True, protocol="udp")
+    # Simulate agent restarts with a changed whitelist, preserving listener scope.
+    revised = lab.firewall(replace(config, whitelist=config.whitelist + (CLIENT + "/32",)))
+    assert_applied_clients(revised.sync([ProxyBan(CLIENT, time.time() + 30)], mode="enforce",
+                                        reconcile_leases=True), set())
+    lab.expect("newly_trusted_client_is_unblocked", True)
+    firewall = lab.firewall(config)
+    assert_applied_clients(firewall.sync([ProxyBan(CLIENT, time.time() + 30)], mode="enforce",
+                                         reconcile_leases=True), {CLIENT})
+    lab.expect("restored_whitelist_reapplies_ban", False)
+    lab.expect("original_trusted_client_still_allowed", True, TRUSTED_CLIENT)
     # A second independent agent can ban the same source on another stream.
     second_config = replace(config, stream_id=config.stream_id + '-second', listener_port=OTHER_PORT)
     second_firewall = lab.firewall(second_config)

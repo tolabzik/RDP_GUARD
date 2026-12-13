@@ -84,11 +84,12 @@ class Guard:
                    for r in self.firewall.backend.list_rules()):
                 raise RuntimeError("Не подтверждена принадлежность правил firewall")
             white = self.store.rows("SELECT network FROM whitelist")
-            blocks = self.store.rows("SELECT network FROM blocks WHERE ended IS NULL")
+            # Proposals will be discarded in the activation transaction below.
+            blocks = self.store.rows("SELECT network FROM blocks WHERE ended IS NULL AND status!='proposed'")
             if any(overlaps(b["network"], w["network"]) for b in blocks for w in white):
                 raise RuntimeError("Пересечение белого списка и блокировок")
             recent = self.store.rows("SELECT COUNT(*) n FROM blocks WHERE kind='dynamic' AND created>?", (now - 60,))[0]["n"]
-            if recent >= self.settings.max_blocks_per_minute or len(blocks) >= self.settings.max_block_entries:
+            if recent >= self.settings.max_blocks_per_minute or len(blocks) > self.settings.max_block_entries:
                 raise RuntimeError("Ожидание освобождения лимита блокировок")
             with self.firewall_lock():
                 if self.emergency_path.exists() or recovery.approval(self.data_dir) != consent:
@@ -204,12 +205,16 @@ class Guard:
             return
         recent = db.execute("SELECT COUNT(*) FROM blocks WHERE kind='dynamic' AND created>?", (now - 60,)).fetchone()[0]
         total = db.execute("SELECT COUNT(*) FROM blocks WHERE ended IS NULL").fetchone()[0]
-        if recent >= self.settings.max_blocks_per_minute or total >= self.settings.max_block_entries:
+        if recent >= self.settings.max_blocks_per_minute or total > self.settings.max_block_entries:
             disposition("circuit-breaker")
             if self.mode == "ACTIVE":
                 self.store.set("mode", "MONITOR ONLY")
                 self.store.set("cleanup_requested", True)
                 self.store.audit("detector", "circuit-breaker", {"recent": recent, "total": total}, now)
+            return
+        if total == self.settings.max_block_entries:
+            # At capacity keep existing protections. Do not admit another entry.
+            disposition("capacity-reached")
             return
         row = db.execute("SELECT count FROM strikes WHERE ip=?", (event.ip,)).fetchone()
         strikes = (row[0] if row else 0) + 1
@@ -482,6 +487,10 @@ class Guard:
 
     def _commit_proxy_binding(self, binding, actor, *, trusted_relay=None):
         """Caller holds Guard.lock; credentials have already been validated."""
+        old = self.store.get("proxy_binding", {})
+        if not binding["enabled"] and old.get("agent_url"):
+            # A pause keeps the profile, never its authority to resume enforcement.
+            binding = dict(old, enabled=False, mode="monitor")
         relays = sorted(set(self.relay_ips()) | set(binding.get("relay_ips", [])))
         if trusted_relay is not None:
             if trusted_relay not in binding.get("relay_ips", []):
@@ -490,6 +499,13 @@ class Guard:
                     "SELECT network FROM blocks WHERE ended IS NULL")):
                 raise ValueError("Trusted relay overlaps an existing block")
         with self.store.transaction() as db:
+            if old != binding:
+                queued = self.store.get("proxy_unblock_queue", [])
+                if queued:
+                    self.store.audit(actor, "unblock-requests-discarded",
+                                     {"count": len(queued), "reason": "binding-changed"}, self.clock())
+                self.store.set("proxy_unblock_queue", [])
+                self.store.set("proxy_unblock_failed", [])
             self.store.set("proxy_binding", binding)
             self.store.set("proxy_relay_ips", relays)
             self.store.set("proxy_status", {})
@@ -555,12 +571,14 @@ class Guard:
                 from .proxy_client import binding_id
                 binding = self.store.get("proxy_binding", {"enabled": False})
                 try:
-                    stale = (status.get("binding_id") != binding_id(binding)
+                    stale = (status.get("transport_healthy") is not True or status.get("binding_id") != binding_id(binding)
                              or not 0 <= self.clock() - instant(status["updated_at_utc"]) <= 20)
                 except (ValueError, KeyError, TypeError):
                     stale = True
                 return {"binding": binding,
                         "relay_ips": self.relay_ips(), "status": status, "stale": stale,
+                        "unblock_pending": [x["client_ip"] for x in self.store.get("proxy_unblock_queue", [])],
+                        "unblock_failed": self.store.get("proxy_unblock_failed", []),
                         "enrollment": self.proxy_enrollment.status() if hasattr(self, "proxy_enrollment") else {"state": "idle"}}
             if operation == "proxy-configure":
                 from .proxy_client import binding_id, validate_binding
@@ -592,14 +610,19 @@ class Guard:
                     raise ValueError("Proxy agent is not configured")
                 ip = address(args["client_ip"])
                 queue = self.store.get("proxy_unblock_queue", [])
+                if any(item["client_ip"] == ip for item in queue):
+                    return {"ok": True, "queued": True}
                 if len(queue) >= 100:
                     raise ValueError("Proxy command queue is full")
                 import uuid
                 from .proxy_client import binding_id
                 queue.append({"id": str(uuid.uuid4()), "client_ip": ip, "created": self.clock(),
                               "binding_id": binding_id(self.store.get("proxy_binding"))})
-                self.store.set("proxy_unblock_queue", queue)
-                self.store.audit(actor, operation, {"client_ip": ip}, self.clock())
+                with self.store.transaction():
+                    failed = self.store.get("proxy_unblock_failed", [])
+                    self.store.set("proxy_unblock_failed", [value for value in failed if value != ip])
+                    self.store.set("proxy_unblock_queue", queue)
+                    self.store.audit(actor, operation, {"client_ip": ip}, self.clock())
                 return {"ok": True, "queued": True}
             if operation == "status":
                 return self.snapshot()
@@ -645,6 +668,11 @@ class Guard:
                           "blacklist": self.store.rows("SELECT network,reason FROM blocks WHERE ended IS NULL AND kind='static'")}
                 if operation == "diagnostics":
                     result |= {"status": self.snapshot(), "audit": self.store.rows("SELECT * FROM audit ORDER BY id DESC LIMIT 100")}
+                    proxy = self.dispatch("proxy-status", {}, actor)
+                    result["proxy"] = {"requested_mode": proxy["binding"].get("mode"),
+                                       "enabled": proxy["binding"].get("enabled"), "stale": proxy["stale"],
+                                       "status": {k: v for k, v in proxy["status"].items() if k not in ("results", "binding_id")},
+                                       "events": [e for e in self.service_journal.recent() if e["component"] == "proxy"][:30]}
                 return result
             if operation == "activate":
                 return self.activate(args, actor)

@@ -135,6 +135,7 @@ def test_binding_changed_during_export_does_not_send(guard):
     probe, sent = worker(guard, exporter=SimpleNamespace(export=changed))
     probe.step()
     assert sent == []
+    assert guard.store.get("proxy_outbox") is None
 
 
 def test_receipt_for_other_binding_is_not_acknowledged(guard):

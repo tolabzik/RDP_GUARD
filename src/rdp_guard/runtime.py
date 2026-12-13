@@ -20,6 +20,16 @@ def configure_logging(directory: Path, name: str):
     logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
 
 
+def _check_proxy_worker(worker, guard, stop):
+    if worker.is_alive() or stop.is_set():
+        return worker
+    guard.service_journal.record("proxy", "restart-requested",
+                                 "Поток обмена завершился. Повторный запуск")
+    replacement = ProxyWorker(guard, stop)
+    replacement.start()
+    return replacement
+
+
 def run_guard(stop: threading.Event):
     from .windows.collector import Collector, QUERIES
     from .windows.firewall import WindowsFirewall
@@ -44,6 +54,7 @@ def run_guard(stop: threading.Event):
         for collector in collectors:
             collector.start()
         proxy_worker.start()
+        next_worker_check = time.monotonic() + 5
         time_sync.start()
         while not stop.is_set():
             try:
@@ -53,6 +64,12 @@ def run_guard(stop: threading.Event):
             (DATA_DIR / "guard.alive").touch()
             if not server.is_alive():
                 raise RuntimeError("Guard IPC thread stopped; restarting service")
+            if time.monotonic() >= next_worker_check:
+                next_worker_check = time.monotonic() + 5
+                try:
+                    proxy_worker = _check_proxy_worker(proxy_worker, guard, stop)
+                except Exception:
+                    logging.exception("Proxy worker restart failed. Retrying")
             stop.wait(1)
     finally:
         stop.set()
