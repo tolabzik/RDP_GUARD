@@ -53,6 +53,42 @@ def test_fast_restart_also_requires_fresh_clock_and_health(guard):
     assert "time_sync" in restored.recovery_status["reason"]
 
 
+@pytest.mark.parametrize("count", [3999, 4000])
+def test_full_static_list_resumes_without_accepting_excess(guard, count):
+    from conftest import failures
+    confirmed(guard)
+    for offset in range(0, count, 1000):
+        entries = [{"network": f"198.18.{i // 250}.{1 + i % 250}"} for i in range(offset, min(offset + 1000, count))]
+        guard.dispatch("import-lists", {"kind": "blacklist", "entries": entries}, "test")
+    guard.clock.now += 43200
+    guard.safety.admin_sessions = []
+    restored = restart(guard)
+    restored.tick(force=True)
+    assert restored.mode == "ACTIVE"
+    assert len(restored.firewall.backend.rules) == 40
+    if count == 4000:
+        with pytest.raises(ValueError, match="capacity"):
+            restored.dispatch("import-lists", {"kind": "blacklist", "entries": [{"network": "198.51.100.10"}]}, "test")
+        failures(restored)
+        assert restored.mode == "ACTIVE" and len(restored.firewall.backend.rules) == 40
+        assert restored.store.rows("SELECT COUNT(*) n FROM blocks WHERE ended IS NULL")[0]["n"] == count
+
+
+def test_runtime_restarts_only_a_dead_worker(guard, monkeypatch):
+    from rdp_guard import runtime
+    stop = threading.Event()
+    launches = []
+    dead = SimpleNamespace(is_alive=lambda: False)
+    running = SimpleNamespace(is_alive=lambda: True, start=lambda: launches.append(1))
+    monkeypatch.setattr(runtime, "ProxyWorker", lambda g, s: running)
+    assert runtime._check_proxy_worker(dead, guard, stop) is running
+    assert runtime._check_proxy_worker(running, guard, stop) is running
+    stop.set()
+    assert runtime._check_proxy_worker(dead, guard, stop) is dead
+    assert launches == [1]
+    assert guard.service_journal.recent()[0]["event"] == "restart-requested"
+
+
 def test_transient_failure_recovers_when_checks_return(guard):
     confirmed(guard)
     guard.safety.ok = False

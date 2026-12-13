@@ -380,6 +380,8 @@ def doctor(runner=run_command, *, instance=None):
                     'Наблюдение недоступно; нужна проверенная перепривязка namespace и перезапуск агента. '
                     'Мастер не меняет привязку автоматически.')
     except (OSError, ValueError, SetupError) as exc:
+        if result["configured"]:
+            result["checks"].update(configured_scope_found=False, pid_namespace_matches=False)
         result['checks']['npm_error'] = str(exc)
     return result
 
@@ -434,7 +436,7 @@ def install_enrollment(receipt, stream, plan, pairing_dir, *, destination=None, 
         'listener_ip': plan['listener_ip'], 'listener_port': stream.container_port,
         'relay_ips': plan['relay_ips'], 'nginx_utc_offset_minutes': stream.utc_offset_minutes,
         'nginx_pid_namespace': stream.namespace, 'whitelist': plan['whitelist'],
-        'recover_npm': True,
+        'recover_npm': True, 'npm_stream_id': f'npm-{stream.config_path.stem}-{stream.container_port}',
         'state_file': str((state_directory or STATE) / 'state.sqlite3'), 'enforcement_validated': False, 'protocols': ['tcp'],
     })
     if destination.exists():

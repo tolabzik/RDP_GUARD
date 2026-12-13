@@ -17,7 +17,7 @@ https://docs.docker.com/engine/network/firewall-nftables/ .
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import ipaddress
 import json
@@ -219,6 +219,7 @@ class ScopedNftFirewall:
         self._lock = threading.RLock()
         self._recent_additions = deque()
         self._applied: dict[str, float] = {}
+        self._deferred = set()
         self._last_sync: float | None = None
 
     def _command(self, args, *, script=None):
@@ -240,7 +241,7 @@ class ScopedNftFirewall:
         except (ValueError, TypeError) as exc:
             raise ProxyFirewallError("Invalid nft read-back JSON") from exc
 
-    def _owned_table(self):
+    def _read_table(self):
         tables = [obj["table"] for obj in self._json(["list", "tables"])
                   if isinstance(obj, dict) and "table" in obj
                   and obj["table"].get("family") == "inet"
@@ -249,11 +250,48 @@ class ScopedNftFirewall:
             return None
         if len(tables) != 1:
             raise ProxyFirewallError("Ambiguous nft table ownership")
-        objects = self._json(["list", "table", "inet", self.config.table_name])
-        self._validate_owned(objects)
+        return self._json(["list", "table", "inet", self.config.table_name])
+
+    def _owned_table(self):
+        objects = self._read_table()
+        if objects is not None:
+            self._validate_owned(objects)
         return objects
 
-    def _validate_owned(self, objects):
+    @staticmethod
+    def _networks(entry):
+        if isinstance(entry, dict) and set(entry) == {"elem"}:
+            entry = entry["elem"]["val"]
+        if isinstance(entry, dict) and set(entry) == {"range"}:
+            first, last = entry["range"]
+            if not isinstance(first, str) or not isinstance(last, str):
+                raise ValueError
+            return ipaddress.summarize_address_range(ipaddress.ip_address(first), ipaddress.ip_address(last))
+        if isinstance(entry, dict) and set(entry) == {"prefix"}:
+            prefix = entry["prefix"]
+            entry = f"{prefix['addr']}/{prefix['len']}"
+        if not isinstance(entry, str):
+            raise ValueError
+        return (ipaddress.ip_network(entry, strict=True),)
+
+    def _config_from_trusted_sets(self, objects):
+        networks = []
+        try:
+            for obj in objects:
+                group = obj.get("set", {})
+                if group.get("name") not in ("trusted4", "trusted6"):
+                    continue
+                for entry in group.get("elem", []):
+                    for net in self._networks(entry):
+                        if group["name"] != f"trusted{net.version}" or len(networks) >= 1000:
+                            raise ValueError
+                        networks.append(str(net))
+            return replace(self.config, whitelist=tuple(networks))
+        except (AttributeError, TypeError, KeyError, ValueError) as exc:
+            raise ProxyFirewallError("Cannot verify existing nft whitelist") from exc
+
+    def _validate_owned(self, objects, *, marker=None):
+        expected_marker = marker or self.config.ownership_marker
         expected_sets = {"banned4", "banned6", "trusted4", "trusted6"}
         sets, tables, chains, rules = set(), 0, 0, 0
         rule_signatures = set()
@@ -265,7 +303,7 @@ class ScopedNftFirewall:
                 continue
             if kind not in {"table", "chain", "set", "rule"} or not isinstance(item, dict):
                 raise ProxyFirewallError("Unexpected object in owned table")
-            if (item.get("family") != "inet" or item.get("comment") != self.config.ownership_marker
+            if (item.get("family") != "inet" or item.get("comment") != expected_marker
                     or (item.get("name") if kind == "table" else item.get("table"))
                     != self.config.table_name):
                 raise ProxyFirewallError("Refusing foreign nft table or object ownership")
@@ -374,7 +412,12 @@ class ScopedNftFirewall:
             if not sys.platform.startswith("linux"):
                 raise ProxyFirewallError("Native nft execution requires Linux")
 
-    def sync(self, bans: Iterable[ProxyBan], *, mode: str = "monitor", now: float | None = None):
+    def ready_to_sync(self):
+        with self._lock:
+            return self._last_sync is None or self.monotonic() - self._last_sync >= self.config.min_sync_interval_seconds
+
+    def sync(self, bans: Iterable[ProxyBan], *, mode: str = "monitor", now: float | None = None,
+             reconcile_leases: bool = False):
         self._authorize(mode)
         now = self.clock() if now is None else now
         plan = build_plan(self.config, bans, now=now)
@@ -387,22 +430,55 @@ class ScopedNftFirewall:
             new = set(desired) - previous
             while self._recent_additions and self._recent_additions[0][0] <= tick - 60:
                 self._recent_additions.popleft()
-            if len(self._recent_additions) + len(new) > self.config.max_new_bans_per_minute:
-                raise ProxyFirewallError("New-ban rate limit exceeded")
+            budget = max(0, self.config.max_new_bans_per_minute - len(self._recent_additions))
+            if len(new) > budget:
+                if not reconcile_leases:
+                    raise ProxyFirewallError("New-ban rate limit exceeded")
+                # Never withdraw live renewals while waiting for room to restore old bans.
+                # Every tick recomputes the eligible set, including expiry and exceptions.
+                waiting = new
+                new = set(sorted(waiting, key=lambda ip: (ip not in self._deferred, ipaddress.ip_address(ip)))[:budget])
+                plan = build_plan(self.config, (b for b in plan.bans if b.client_ip in previous or b.client_ip in new),
+                                  now=now)
+                desired = {b.client_ip: b.expires_at for b in plan.bans}
+                deferred = waiting - new
+            else:
+                deferred = set()
             # Removal-only reconciliation is never held up by the write throttle.
             removal_only = set(desired) < previous and all(
                 expiry <= self._applied[ip] for ip, expiry in desired.items())
             if (not removal_only and self._last_sync is not None
                     and tick - self._last_sync < self.config.min_sync_interval_seconds):
                 raise ProxyFirewallError("Firewall sync rate limit exceeded")
-            existing = self._owned_table()
-            plan = build_plan(self.config, plan.bans, now=now, table_exists=existing is not None)
+            existing = self._read_table()
+            migrate = False
+            if existing is not None:
+                if reconcile_leases:
+                    # Reconstruct the old marker from the actual trusted sets. The listener,
+                    # protocols, stream, size, TTL and every owned object must still match.
+                    prior = self._config_from_trusted_sets(existing)
+                    self._validate_owned(existing, marker=prior.ownership_marker)
+                    migrate = prior.whitelist != self.config.whitelist
+                    if migrate:
+                        self._members(existing)
+                else:
+                    self._validate_owned(existing)
+
+            accepted = plan.bans
+
+            def transaction(at):
+                result = build_plan(self.config, accepted, now=at, table_exists=existing is not None and not migrate)
+                if migrate:
+                    # A single nft transaction preserves the old table on check/apply failure.
+                    result = replace(result, script=f"delete table inet {self.config.table_name}\n" + result.script)
+                return result
+
+            plan = transaction(now)
             self._command(["-c", "-f", "-"], script=plan.script)
             # Ownership reads and nft --check may take time. Never give a stale
             # absolute expiry a fresh full timeout when the transaction applies.
             elapsed = max(0, self.monotonic() - tick)
-            plan = build_plan(self.config, plan.bans, now=now + elapsed,
-                              table_exists=existing is not None)
+            plan = transaction(now + elapsed)
             desired = {ban.client_ip: ban.expires_at for ban in plan.bans}
             new &= set(desired)
             # Charge attempted writes too: a timeout/read-back failure must not
@@ -413,7 +489,10 @@ class ScopedNftFirewall:
             actual = self._owned_table()
             if actual is None or self._members(actual) != set(desired):
                 raise ProxyFirewallError("Firewall read-back differs from desired bans")
+            if reconcile_leases and self._config_from_trusted_sets(actual).whitelist != self.config.whitelist:
+                raise ProxyFirewallError("Firewall read-back differs from trusted networks")
             self._applied = desired
+            self._deferred = deferred
             return ProxyFirewallResult(True, "applied", plan)
 
     def remove(self, *, mode: str = "monitor"):
@@ -430,4 +509,5 @@ class ScopedNftFirewall:
             if self._owned_table() is not None:
                 raise ProxyFirewallError("Owned table removal failed read-back")
             self._applied.clear()
+            self._deferred.clear()
             return ProxyFirewallResult(True, "removed")

@@ -27,6 +27,8 @@ def native_objects(settings, ips=()):
             if prefix == "banned":
                 item["elem"] = [{"elem": {"val": ip, "timeout": 30, "expires": 29}} for ip in ips
                                 if ipaddress.ip_address(ip).version == version]
+            else:
+                item["elem"] = [n for n in settings.whitelist if ipaddress.ip_network(n).version == version]
             result.append({"set": item})
     result.append({"chain": {**common, "name": "ingress", "type": "filter", "hook": "prerouting",
                              "prio": -150, "policy": "accept"}})
@@ -66,9 +68,14 @@ class FakeNft:
                 return subprocess.CompletedProcess(args, 1, "", "syntax invalid")
         elif args[1:] == ["-f", "-"]:
             script = kwargs["input"]
-            if script.startswith("delete table"):
+            if script.startswith("delete table") and "create table" not in script:
                 self.objects = None
             else:
+                if "create table" in script:
+                    networks = re.findall(r'elements = \{ ([^}]+) \}', script)
+                    self.settings = replace(self.settings, whitelist=tuple(
+                        item.strip() for group in networks for item in group.split(",")))
+                    assert self.settings.ownership_marker in script
                 ips = re.findall(r"([0-9a-f.:]+) timeout \d+s", script)
                 self.objects = native_objects(self.settings, [] if self.lose_readback else ips)
         else:

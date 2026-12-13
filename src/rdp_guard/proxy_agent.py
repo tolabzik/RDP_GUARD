@@ -45,6 +45,8 @@ CREATE INDEX IF NOT EXISTS decisions_time ON decisions(timestamp);
 CREATE INDEX IF NOT EXISTS decisions_client_time ON decisions(client_ip,timestamp);
 CREATE TABLE IF NOT EXISTS bans(client_ip TEXT PRIMARY KEY, created REAL, expires REAL);
 CREATE TABLE IF NOT EXISTS suppression(client_ip TEXT PRIMARY KEY, until REAL);
+CREATE TABLE IF NOT EXISTS unresolved(id TEXT PRIMARY KEY, timestamp REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS unresolved_time ON unresolved(timestamp);
 """
 
 
@@ -72,7 +74,7 @@ def load_config(value):
                 "listener_ip", "listener_port", "relay_ips", "nginx_utc_offset_minutes", "whitelist"}
     optional = {"schema", "nginx_pid_namespace", "threshold", "window_seconds", "ban_seconds",
                 "max_blocks", "max_blocks_per_minute", "enforcement_validated", "protocols",
-                "state_file", "epoch_seconds", "max_records", "max_log_bytes", "recover_npm"}
+                "state_file", "epoch_seconds", "max_records", "max_log_bytes", "recover_npm", "npm_stream_id"}
     if required - value.keys() or value.keys() - required - optional:
         raise ValueError("Missing or unknown agent configuration fields")
     cfg = dict(value)
@@ -94,6 +96,9 @@ def load_config(value):
             raise ValueError("Backend/listener must use routable unicast addresses")
     for key in ("api_port", "backend_port", "listener_port"):
         cfg[key] = integer(cfg[key], 1, 65535)
+    if "npm_stream_id" in cfg and not re.fullmatch(
+            rf"npm-[0-9]+-{cfg['listener_port']}", slug(cfg["npm_stream_id"])):
+        raise ValueError("Invalid NPM stream identity or listener port")
     for key in ("ca_file", "cert_file", "key_file", "nginx_log"):
         if not absolute_path(cfg[key]):
             raise ValueError("Agent paths must be absolute")
@@ -141,7 +146,7 @@ class LeasedFirewall:
         from .proxy_firewall import ProxyBan
         now = self.clock()
         result = self.backend.sync([ProxyBan(ip, now + ttl) for ip, ttl in bans.items() if ttl > 0],
-                                   mode="enforce", now=now)
+                                   mode="enforce", now=now, reconcile_leases=True)
         if not result.applied or result.plan is None:
             raise RuntimeError("Native firewall did not verify application")
         return {ban.client_ip: ban.expires_at for ban in result.plan.bans}
@@ -222,7 +227,7 @@ class Agent:
         self.applied_monotonic = {}
         self.last_firewall_monotonic = float("-inf")
         self.capture_epoch, self.capture_healthy, self.checkpoint = "", False, None
-        self.unresolved, self.last_firewall = 0, 0
+        self.deferred_bans, self.last_firewall = 0, 0
 
     def authorize(self, fingerprint, envelope):
         if fingerprint != self.config["client_sha256"]:
@@ -247,8 +252,8 @@ class Agent:
                     raise ValueError("Unknown result status")
                 if sort not in ("recent", "attempts", "ip"):
                     raise ValueError("Unknown result sorting")
-                offset = integer(envelope["offset"], 0, 100000)
-                rows = [r for r in self.results(limit=100000) if query.lower() in r["client_ip"].lower()
+                offset = integer(envelope["offset"], 0, 110000)
+                rows = [r for r in self.results(limit=110000) if query.lower() in r["client_ip"].lower()
                         and (not state or r["status"] == state)]
                 if sort == "attempts":
                     rows.sort(key=lambda row: (-row["attempts"], row["client_ip"]))
@@ -278,6 +283,8 @@ class Agent:
                 # advancing native cutoff can establish a new active generation.
                 if envelope["mode"] == "monitor":
                     self.mode = "monitor"
+                    self.db.execute("UPDATE decisions SET status='removed',expires=NULL "
+                                    "WHERE status IN ('blocked','pending','suspended') AND expires>?", (now,))
                     self.db.execute("DELETE FROM bans")
                 elif cutoff > self.last_evidence and self.mode != "enforce":
                     self.mode = "enforce"
@@ -291,35 +298,55 @@ class Agent:
                 # Replaying an identical export cannot extend this deadline.
                 self.last_evidence = max(self.last_evidence, cutoff)
             elif path == "/v1/unblock":
-                if set(envelope) != {"stream_id", "backend_id", "client_ip"}:
+                if set(envelope) == {"stream_id", "backend_id", "client_ip"}:
+                    clients = [envelope["client_ip"]]
+                elif set(envelope) == {"stream_id", "backend_id", "client_ips"}:
+                    clients = envelope["client_ips"]
+                else:
                     raise ValueError("Unknown unblock fields")
-                client = address(envelope["client_ip"])
-                self.db.execute("DELETE FROM suppression WHERE until<=?", (self.clock(),))
-                if (not self.db.execute("SELECT 1 FROM suppression WHERE client_ip=?", (client,)).fetchone()
-                        and self.db.execute("SELECT COUNT(*) FROM suppression").fetchone()[0] >= MAX_SUPPRESSIONS):
-                    raise ValueError("Manual unblock capacity reached")
-                self.db.execute("DELETE FROM bans WHERE client_ip=?", (client,))
-                self.db.execute("INSERT OR REPLACE INTO suppression VALUES (?,?)",
-                                (client, self.clock() + self.config["window_seconds"]))
-                status = "removal_pending" if self.applied_until.get(client, 0) > self.clock() else "removed"
-                self.db.execute("UPDATE decisions SET status=?,expires=NULL WHERE client_ip=?", (status, client))
-                self.last_firewall = 0
+                if not isinstance(clients, list) or not 1 <= len(clients) <= 50:
+                    raise ValueError("Invalid unblock batch")
+                self._unblock({address(client) for client in clients})
             else:
                 raise LookupError("Unknown agent endpoint")
             return {"ok": True, "status": self.status(), "results": self.results()}
+
+    def _unblock(self, clients):
+        now = self.clock()
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self.db.execute("DELETE FROM suppression WHERE until<=?", (now,))
+            self.db.executemany("INSERT OR REPLACE INTO suppression VALUES (?,?)",
+                                ((ip, now + self.config["window_seconds"]) for ip in clients))
+            if self.db.execute("SELECT COUNT(*) FROM suppression").fetchone()[0] > MAX_SUPPRESSIONS:
+                raise ValueError("Manual unblock capacity reached")
+            for client in clients:
+                self.db.execute("DELETE FROM bans WHERE client_ip=?", (client,))
+                status = "removal_pending" if self.applied_until.get(client, 0) > now else "removed"
+                self.db.execute("UPDATE decisions SET status=?,expires=NULL WHERE client_ip=?", (status, client))
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+        if clients.intersection(self.applied_until):
+            self.last_firewall = 0
 
     def _protected(self, client):
         infrastructure = set(self.config["relay_ips"]) | {
             self.config["listener_ip"], self.config["backend_ip"], self.config["api_host"]}
         return client in infrastructure or any(contains(net, client) for net in self.config["whitelist"])
 
+    @staticmethod
+    def _failure_id(result):
+        return hashlib.sha256((result["computer"] + "|" + str(result["failure_record_id"])
+                               + "|" + result["failure_timestamp_utc"]).encode()).hexdigest()
+
     def _record(self, result, now, eligible, generation):
         if result["status"] != "demonstrated_candidate" or result["proxy_ip"] not in self.config["relay_ips"]:
             return False
         client = address(result["client_ip"])
         timestamp = instant(result["failure_timestamp_utc"])
-        key = hashlib.sha256((result["computer"] + "|" + str(result["failure_record_id"])
-                              + "|" + result["failure_timestamp_utc"]).encode()).hexdigest()
+        key = self._failure_id(result)
         conn = result["nginx_connection"]
         connection = "|".join(str(conn[field]) for field in ("capture_id", "worker_pid", "connection_id"))
         if self.db.execute("SELECT 1 FROM decisions WHERE id=? OR connection_id=?", (key, connection)).fetchone():
@@ -365,7 +392,12 @@ class Agent:
         with self.lock:
             now = self.clock()
             self.db.execute("DELETE FROM pending WHERE received<?", (now - 120,))
-            self.db.execute("DELETE FROM decisions WHERE timestamp<?", (now - 7200,))
+            self.db.execute("DELETE FROM decisions WHERE timestamp<? AND (expires IS NULL OR expires<?)",
+                            (now - 7200, now - 7200))
+            self.db.execute("UPDATE decisions SET status='expired' WHERE expires<=? "
+                            "AND status IN ('blocked','pending','suspended')", (now,))
+            since = now - self.config["window_seconds"]
+            self.db.execute("DELETE FROM unresolved WHERE timestamp<? OR timestamp>?", (since, now + 2))
             self.db.execute("DELETE FROM suppression WHERE until<=?", (now,))
             self.db.execute("DELETE FROM bans WHERE expires<=?", (now,))
             snapshot = self.capture.snapshot()
@@ -376,7 +408,7 @@ class Agent:
             fresh = 0 <= now - self.last_evidence <= 15
             eligible = (self.mode == "enforce" and self.config["enforcement_validated"]
                         and self.capture_healthy and fresh and self.firewall is not None)
-            self.unresolved = 0
+            missing = {}
             if self.capture_healthy:
                 for row in self.db.execute("SELECT * FROM pending ORDER BY received").fetchall():
                     document = json.loads(row["document"])
@@ -388,12 +420,29 @@ class Agent:
                         allow = eligible and row["mode"] == "enforce" and row["generation"] == self.activation_generation
                         generation = row["generation"] if allow else "observation"
                         if not self._record(result, now, allow, generation):
-                            self.unresolved += 1
+                            timestamp = instant(result["failure_timestamp_utc"])
+                            if since <= timestamp <= now + 2:
+                                missing[self._failure_id(result)] = timestamp
                             remaining = True
                     if not remaining:
                         self.db.execute("DELETE FROM pending WHERE id=?", (row["id"],))
-            if self.firewall is not None and (now - self.last_firewall >= 5 or now < self.last_firewall
-                                              or self.monotonic() - self.last_firewall_monotonic >= 5):
+                if missing:
+                    self.db.execute("BEGIN IMMEDIATE")
+                    try:
+                        self.db.executemany("INSERT OR IGNORE INTO unresolved VALUES (?,?)", missing.items())
+                        self.db.execute("DELETE FROM unresolved WHERE id IN "
+                                        "(SELECT id FROM unresolved ORDER BY timestamp DESC LIMIT -1 OFFSET 100000)")
+                        self.db.execute("COMMIT")
+                    except BaseException:
+                        self.db.execute("ROLLBACK")
+                        raise
+            elapsed = self.monotonic() - self.last_firewall_monotonic
+            due = now - self.last_firewall >= 5 or now < self.last_firewall or elapsed >= 5
+            # Several unblock requests can arrive between renewals. Coalesce them
+            # until the native writer can renew the other leases in the same batch.
+            if due and isinstance(self.firewall, LeasedFirewall) and not self.firewall.backend.ready_to_sync():
+                due = False
+            if self.firewall is not None and due:
                 current = self.capture.snapshot()
                 if not current["healthy"] or current.get("epoch") != self.capture_epoch:
                     eligible = False
@@ -414,6 +463,7 @@ class Agent:
                 # convention is retained for the in-memory test adapter.
                 self.applied_until = (verified if verified is not None else
                                       {ip: apply_now + ttl for ip, ttl in bans.items() if ttl > 0})
+                self.deferred_bans = sum(ttl > 0 and ip not in self.applied_until for ip, ttl in bans.items())
                 finished_wall, finished_mono = self.clock(), self.monotonic()
                 self.applied_monotonic = {ip: finished_mono + min(30, max(0, until - finished_wall))
                                           for ip, until in self.applied_until.items()}
@@ -430,16 +480,20 @@ class Agent:
 
     def status(self):
         now = self.clock()
-        counts = dict(self.db.execute("SELECT status,COUNT(*) FROM decisions WHERE timestamp>=? GROUP BY status",
-                                      (now - self.config["window_seconds"],)).fetchall())
+        since = now - self.config["window_seconds"]
+        counts = dict(self.db.execute("SELECT status,COUNT(*) FROM decisions WHERE timestamp BETWEEN ? AND ? GROUP BY status",
+                                      (since, now + 2)).fetchall())
+        unresolved = self.db.execute("SELECT COUNT(*) FROM unresolved u WHERE timestamp BETWEEN ? AND ? "
+                                     "AND NOT EXISTS (SELECT 1 FROM decisions d WHERE d.id=u.id)",
+                                     (since, now + 2)).fetchone()[0]
         fresh = 0 <= now - self.last_evidence <= 15
         return {"healthy": self.capture_healthy and fresh and not self.error,
                 "mode": "enforce" if self.mode == "enforce" and self.config["enforcement_validated"]
                         and self.capture_healthy and fresh and not self.error and self.firewall is not None else "monitor",
-                "enforcement_allowed": self.config["enforcement_validated"],
+                "enforcement_allowed": self.config["enforcement_validated"], "unblock_batch_limit": 50,
                 "capture_healthy": self.capture_healthy, "capture_epoch": self.capture_epoch,
                 "checkpoint_utc": self.checkpoint, "last_evidence_utc": utc(self.last_evidence) if self.last_evidence else None,
-                "matched": sum(counts.values()), "unresolved": self.unresolved,
+                "matched": sum(counts.values()), "unresolved": unresolved, "deferred_bans": self.deferred_bans,
                 "proposed": counts.get("proposed", 0),
                 "active_bans": sum(until > now and self.applied_monotonic.get(ip, 0) > self.monotonic()
                                    for ip, until in self.applied_until.items()),
@@ -447,14 +501,20 @@ class Agent:
 
     def results(self, limit=100):
         # One current row per client; native decision/proof history stays in SQLite.
+        now = self.clock()
         result = [dict(row) for row in self.db.execute("""
-            SELECT client_ip,attempts,status,reason,expires FROM (
+            WITH ranked AS (
                 SELECT client_ip,attempts,status,reason,expires,timestamp,
                        ROW_NUMBER() OVER (PARTITION BY client_ip ORDER BY timestamp DESC,id DESC) AS rank
                 FROM decisions
-            ) WHERE rank=1 ORDER BY timestamp DESC LIMIT ?
-        """, (limit,))]
-        now = self.clock()
+            ), clients AS (
+                SELECT client_ip,attempts,status,reason,expires,timestamp FROM ranked WHERE rank=1
+                UNION ALL
+                SELECT client_ip,0,'suspended','retained_ban',expires,created FROM bans b WHERE expires>?
+                  AND NOT EXISTS (SELECT 1 FROM decisions d WHERE d.client_ip=b.client_ip)
+            )
+            SELECT client_ip,attempts,status,reason,expires FROM clients ORDER BY timestamp DESC,client_ip LIMIT ?
+        """, (now, limit))]
         logical = {row["client_ip"]: row["expires"] for row in
                    self.db.execute("SELECT client_ip,expires FROM bans WHERE expires>?", (now,))}
         for row in result:
@@ -467,7 +527,7 @@ class Agent:
                                                    else ("suspended", logical[client]))
             elif row["status"] == "removal_pending":
                 row["status"] = "removed"
-            elif row["status"] == "blocked":
+            elif row["status"] in ("blocked", "suspended", "pending") and row["expires"] is not None:
                 row["status"], row["expires"] = "expired", None
         return result
 

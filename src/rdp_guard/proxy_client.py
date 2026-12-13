@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
+import logging
 import math
 from pathlib import Path
 import re
@@ -14,6 +15,7 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
+from . import recovery
 from .models import address
 from .proxy_evidence import instant, ip, read_windows, windows_log_coverage
 from .windows.proxy_export import MAX_BYTES, NativeProxyExporter, utc
@@ -108,7 +110,7 @@ def sanitize_status(receipt):
     for name in ("healthy", "enforcement_allowed", "capture_healthy"):
         if type(status.get(name)) is bool:
             clean[name] = status[name]
-    for name in ("matched", "unresolved", "proposed", "active_bans"):
+    for name in ("matched", "unresolved", "proposed", "active_bans", "deferred_bans", "unblock_batch_limit"):
         if type(status.get(name)) is int and 0 <= status[name] <= 2**63 - 1:
             clean[name] = status[name]
     for name in ("mode", "capture_epoch", "stream_id", "backend_id", "computer"):
@@ -200,6 +202,10 @@ class ProxyTransport:
             connection.close()
 
 
+class EvidenceIssue(ValueError):
+    """A fixed, operator-safe diagnosis. Never include event contents."""
+
+
 class ProxyWorker(threading.Thread):
     def __init__(self, guard, stop, *, exporter=None, transport_factory=ProxyTransport, clock=time.time):
         super().__init__(name="proxy-evidence", daemon=True)
@@ -207,6 +213,20 @@ class ProxyWorker(threading.Thread):
         self.exporter = exporter or NativeProxyExporter(clock=clock)
         self.transport_factory = transport_factory
         self.phase = "configuration"
+        self.current_key = None
+        self.log_bounds = None
+        self.last_transition = None
+
+    def _transition(self, event, detail):
+        journal = getattr(self.guard, "service_journal", None)
+        if journal and self.last_transition != (event, detail):
+            journal.transition("proxy", event, detail, now=self.clock())
+            self.last_transition = (event, detail)
+
+    def _recovering(self, cfg):
+        return (cfg["mode"] == "enforce" and self.guard.mode != "ACTIVE"
+                and getattr(self.guard, "recovery_status", {}).get("state") == "waiting"
+                and not self.guard.emergency_path.exists() and recovery.approval(self.guard.data_dir) is not None)
 
     def _mode(self, cfg, now):
         if cfg["mode"] != "enforce" or self.guard.mode != "ACTIVE" or self.guard.emergency_path.exists():
@@ -221,8 +241,22 @@ class ProxyWorker(threading.Thread):
         return "monitor"
 
     def _status(self, value):
-        if not self.stop.is_set():
-            self.guard.store.set("proxy_status", dict(value, updated_at_utc=utc(self.clock())))
+        with self.guard.lock:
+            store = self.guard.store
+            if self.stop.is_set() or binding_id(store.get("proxy_binding", {})) != value.get("binding_id"):
+                return
+            previous = store.get("proxy_status", {})
+            if previous.get("binding_id") == value["binding_id"]:
+                for field in ("last_sent_utc", "last_error", "last_error_utc", "last_recovered_utc",
+                              "last_log_bounds", "last_error_phase", "unblock_batch_limit"):
+                    if field in previous:
+                        value.setdefault(field, previous[field])
+                if previous.get("error") and value.get("transport_healthy") and not value.get("error"):
+                    value["last_recovered_utc"] = utc(self.clock())
+            if value.get("error"):
+                value.update(last_error=value["error"], last_error_utc=utc(self.clock()),
+                             last_error_phase="Linux" if value.get("transport_healthy") else self.phase)
+            store.set("proxy_status", dict(value, updated_at_utc=utc(self.clock())))
 
     @staticmethod
     def _receipt(cfg, receipt):
@@ -232,22 +266,36 @@ class ProxyWorker(threading.Thread):
             raise ValueError("Proxy receipt does not belong to this binding")
         return clean
 
-    @staticmethod
-    def _document(cfg, document, now):
+    def _document(self, cfg, document, now):
         events, issues = read_windows(document)
         start, end = instant(document["requested_start_utc"]), instant(document["requested_end_utc"])
-        if (issues or windows_log_coverage(document, events)["status"] != "retained"
-                or document.get("computer", "").rstrip(".").casefold() != cfg["computer"].rstrip(".").casefold()
+        coverage = windows_log_coverage(document, events)
+        if coverage["status"] != "retained":
+            snapshot = document.get("log_coverage", {}).get("after", {})
+            self.log_bounds = {}
+            for name in ("oldest", "newest"):
+                if snapshot.get(name):
+                    self.log_bounds[name] = utc(instant(snapshot[name]["timestamp_utc"]))
+            if "query_start_predates_retained_history" in coverage["reasons"]:
+                raise EvidenceIssue("RdpCoreTS: начало нужного интервала уже вытеснено из журнала")
+            raise EvidenceIssue("RdpCoreTS: не удалось подтвердить границы журнала")
+        if document.get("truncated"):
+            raise EvidenceIssue("RdpCoreTS: превышен лимит событий в выгрузке")
+        if document.get("computer", "").rstrip(".").casefold() != cfg["computer"].rstrip(".").casefold():
+            raise EvidenceIssue("RdpCoreTS: имя компьютера не соответствует привязке")
+        if (issues
                 or document.get("event_count") != len(document.get("events", []))
                 or not 0 <= now - end <= RETRY_SECONDS or abs(end - start - 30) > 0.000001
                 or abs(start - instant(document["query_start_utc"]) - 5) > 0.000001
                 or document.get("max_events") != 5000 or document.get("lookback_seconds") != 5):
-            raise ValueError("Proxy evidence is incomplete or native host/retention/window checks failed")
+            raise EvidenceIssue("RdpCoreTS: неполная выгрузка или неверный временной интервал")
 
     def _unblocks(self, cfg, key, now):
         # Guard dispatch uses the same lock when appending. Only queue bookkeeping
         # is locked; the TLS request runs after the lock has been released.
         with self.guard.lock:
+            if binding_id(self.guard.store.get("proxy_binding", {})) != key:
+                return 0
             queue = self.guard.store.get("proxy_unblock_queue", [])
             if not isinstance(queue, list) or len(queue) > 100:
                 raise ValueError("Invalid proxy unblock queue")
@@ -264,24 +312,39 @@ class ProxyWorker(threading.Thread):
                     continue
             discarded = len(queue) - len(valid)
             if discarded:
-                self.guard.store.set("proxy_unblock_queue", valid)
-                self.guard.store.audit("proxy-worker", "unblock-requests-discarded", {"count": discarded}, now)
+                expired = [item["client_ip"] for item in queue if item not in valid and isinstance(item, dict)
+                           and item.get("binding_id") == key and isinstance(item.get("client_ip"), str)]
+                with self.guard.store.transaction():
+                    failed = self.guard.store.get("proxy_unblock_failed", [])
+                    self.guard.store.set("proxy_unblock_failed", (failed + expired)[-100:])
+                    self.guard.store.set("proxy_unblock_queue", valid)
+                    self.guard.store.audit("proxy-worker", "unblock-requests-discarded", {"count": discarded}, now)
         if not valid or self.stop.is_set():
             return discarded
-        current = validate_binding(self.guard.data_dir, self.guard.store.get("proxy_binding", {}))
-        if binding_id(current) != key:
-            return discarded
         self.phase = "unblock delivery"
-        item = valid[0]
-        clean = self._receipt(current, self.transport_factory(current).post("/v1/unblock", dict(
-            stream_id=current["stream_id"], backend_id=current["backend_id"], client_ip=item["client_ip"])))
-        if self.stop.is_set():
-            return discarded
-        with self.guard.lock:
-            remaining = self.guard.store.get("proxy_unblock_queue", [])
-            self.guard.store.set("proxy_unblock_queue", [row for row in remaining if row.get("id") != item["id"]])
-        self._status(dict(clean, enabled=True, transport_healthy=True, last_unblock_utc=utc(self.clock()),
-                          discarded_unblock_requests=discarded, binding_id=key))
+        previous = self.guard.store.get("proxy_status", {})
+        limit = 50 if previous.get("binding_id") == key and previous.get("unblock_batch_limit") == 50 else 1
+        # A previous-version agent accepts individual requests. Bound the time spent
+        # draining the queue so a slow agent cannot starve the evidence heartbeat.
+        deadline = time.monotonic() + 1.5
+        for offset in range(0, min(len(valid), 100 if limit > 1 else 10), limit):
+            batch = valid[offset:offset + limit]
+            current = validate_binding(self.guard.data_dir, self.guard.store.get("proxy_binding", {}))
+            if (self.stop.is_set() or binding_id(current) != key or time.monotonic() >= deadline
+                    or any(not 0 <= self.clock() - item["created"] <= RETRY_SECONDS for item in batch)):
+                break
+            payload = dict(stream_id=cfg["stream_id"], backend_id=cfg["backend_id"])
+            if len(batch) == 1:
+                payload["client_ip"] = batch[0]["client_ip"]
+            else:
+                payload["client_ips"] = [item["client_ip"] for item in batch]
+            self._receipt(current, self.transport_factory(current).post("/v1/unblock", payload))
+            if self.stop.is_set():
+                break
+            delivered = {item["id"] for item in batch}
+            with self.guard.lock:
+                remaining = self.guard.store.get("proxy_unblock_queue", [])
+                self.guard.store.set("proxy_unblock_queue", [row for row in remaining if row.get("id") not in delivered])
         return discarded
 
     def step(self):
@@ -289,16 +352,36 @@ class ProxyWorker(threading.Thread):
             return
         store, now = self.guard.store, self.clock()
         self.phase = "configuration"
-        cfg = validate_binding(self.guard.data_dir, store.get("proxy_binding", {}))
+        self.log_bounds = None
+        self.current_key = None
+        raw = store.get("proxy_binding", {})
+        self.current_key = binding_id(raw)
+        cfg = validate_binding(self.guard.data_dir, raw)
         if not cfg["enabled"]:
             if store.get("proxy_outbox") is not None:
                 store.set("proxy_outbox", None)
             return
         key = binding_id(cfg)
-        discarded_unblocks = self._unblocks(cfg, key, now)
-        if self.stop.is_set():
-            return
-        pending = store.get("proxy_outbox")
+        discarded_unblocks = 0
+        unblock_error = ""
+        try:
+            discarded_unblocks = self._unblocks(cfg, key, now)
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            unblock_error = f"Снятие блокировок не подтверждено ({type(exc).__name__})"
+        with self.guard.lock:
+            if self.stop.is_set() or binding_id(store.get("proxy_binding", {})) != key:
+                return
+            pending = store.get("proxy_outbox")
+            # During startup never send an explicit monitor command: older agents
+            # delete their durable bans on that command. Short nft leases still expire.
+            if self._recovering(cfg):
+                if pending is not None:
+                    store.set("proxy_outbox", None)
+                self._status(dict(enabled=True, healthy=False, transport_healthy=False, binding_id=key,
+                                  waiting_for_guard=True, unblock_error=unblock_error))
+                self._transition("waiting", "Ожидание восстановления ACTIVE. Правила Linux не продлеваются")
+                return
+        now = self.clock()
         discarded = False
         if pending is not None:
             try:
@@ -317,13 +400,14 @@ class ProxyWorker(threading.Thread):
             pending = dict(binding_id=key, created_at=now, mode=self._mode(cfg, now), document=document)
             if len(json.dumps(pending).encode("utf-8")) > MAX_BYTES - 4096:
                 raise ValueError("Proxy outbox exceeds size limit")
-            if self.stop.is_set():
-                return
-            store.set("proxy_outbox", pending)
+            with self.guard.lock:
+                if self.stop.is_set() or binding_id(store.get("proxy_binding", {})) != key or self._recovering(cfg):
+                    return
+                store.set("proxy_outbox", pending)
         self._document(cfg, pending["document"], self.clock())
         # Configuration can be changed while native reads or a previous send are running.
         current = validate_binding(self.guard.data_dir, store.get("proxy_binding", {}))
-        if binding_id(current) != key or self.stop.is_set():
+        if binding_id(current) != key or self.stop.is_set() or self._recovering(current):
             return
         mode = self._mode(current, self.clock())
         if pending.get("mode") != "enforce":
@@ -333,15 +417,19 @@ class ProxyWorker(threading.Thread):
         self.phase = "evidence delivery"
         receipt = self.transport_factory(current).post("/v1/evidence", envelope)
         clean = self._receipt(current, receipt)
-        if self.stop.is_set():
-            return
-        if binding_id(validate_binding(self.guard.data_dir, store.get("proxy_binding", {}))) != key:
-            return
-        store.set("proxy_outbox", None)
-        self._status(dict(clean, enabled=True, transport_healthy=True, outbox_pending=False,
+        with self.guard.lock:
+            if self.stop.is_set() or binding_id(store.get("proxy_binding", {})) != key:
+                return
+            store.set("proxy_outbox", None)
+        self.phase = "status storage"
+        self._status(dict(clean, enabled=True, transport_healthy=True, outbox_pending=False, unblock_error=unblock_error,
                           outgoing_mode=mode, discarded_stale_snapshot=discarded,
                           discarded_unblock_requests=discarded_unblocks, last_sent_utc=utc(self.clock()),
                           binding_id=key))
+        if clean["error"] or unblock_error:
+            self._transition("degraded", clean["error"] or unblock_error)
+        else:
+            self._transition("connected", f"Обмен подтверждён. Отправлено {mode}, Linux {clean.get('mode', '?')}")
 
     def run(self):
         while not self.stop.is_set():
@@ -351,7 +439,15 @@ class ProxyWorker(threading.Thread):
             except Exception as exc:
                 if self.stop.is_set():
                     break
-                self._status(dict(enabled=True, healthy=False, transport_healthy=False,
-                                  error=f"Proxy {self.phase} failed ({type(exc).__name__})",
-                                  outbox_pending=self.guard.store.get("proxy_outbox") is not None))
+                error = str(exc) if isinstance(exc, EvidenceIssue) else f"Proxy {self.phase} failed ({type(exc).__name__})"
+                try:
+                    self._transition("retrying", error)
+                    failed = dict(enabled=True, healthy=False, transport_healthy=False, error=error,
+                                  binding_id=self.current_key,
+                                  outbox_pending=self.guard.store.get("proxy_outbox") is not None)
+                    if self.log_bounds:
+                        failed["last_log_bounds"] = self.log_bounds
+                    self._status(failed)
+                except Exception as secondary:
+                    logging.error("Proxy status unavailable (%s). Retrying. %s", type(secondary).__name__, error)
             self.stop.wait(max(0, 5 - (time.monotonic() - started)))

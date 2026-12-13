@@ -2,6 +2,7 @@
 const $ = id => document.getElementById(id);
 let csrf = "", view = "dashboard", loading = false, filters = {}, offset = 0;
 let proxyFilter = {query:"",status:"",sort:"recent",offset:0}, proxySelection = new Set();
+let proxySelectionBinding = "";
 const titles = {dashboard:"Обзор защиты", events:"События аутентификации", blocks:"Блокировки", whitelist:"Белый список", proxy:"Защита через прокси", settings:"Настройки защиты", system:"Система и диагностика"};
 const fmt = value => value ? new Date(value * 1000).toLocaleString("ru-RU") : "—";
 const number = value => Number(value || 0).toLocaleString("ru-RU");
@@ -232,7 +233,7 @@ function proxyLists(page,labels,queryError) {
   search.onsubmit=event=>{event.preventDefault();proxyFilter={...Object.fromEntries(new FormData(search)),offset:0};proxySelection.clear();render();};
   const removeSelected=()=>{
     if(!proxySelection.size)throw new Error("Сначала выберите IP в таблице");
-    return confirmAction("Снять выбранные блокировки",`Будут сняты блокировки для ${proxySelection.size} IP только на этом прокси. Доверенными эти IP не станут.`,async()=>{
+    return confirmAction("Снять выбранные блокировки",`Отправить запросы на снятие для ${proxySelection.size} IP? До подтверждения Linux они останутся в очереди. Доверенными эти IP не станут.`,async()=>{
       for(const ip of [...proxySelection]) {await api("proxy-unblock",{client_ip:ip});proxySelection.delete(ip);}
     });
   };
@@ -241,7 +242,7 @@ function proxyLists(page,labels,queryError) {
       if(event.target.checked)proxySelection.add(r.client_ip);else proxySelection.delete(r.client_ip);
     }}) : "—",
     el("div",{},el("span",{class:"mono"},r.client_ip),button("Копировать",()=>navigator.clipboard.writeText(r.client_ip))),
-    number(r.attempts),badge(labels[r.status] || r.status,r.status==="blocked" ? "good" : r.status==="suspended" ? "warn" : ""),
+    r.reason==="retained_ban" ? "—" : number(r.attempts),badge(labels[r.status] || r.status,r.status==="blocked" ? "good" : r.status==="suspended" ? "warn" : ""),
     el("span",{title:r.reason || ""},fmt(r.expires)),
     ["pending","blocked","proposed","suspended"].includes(r.status) ? button("Снять",()=>confirmAction("Снять блокировку",`IP ${r.client_ip}. Повторные решения подавляются на время окна обнаружения.`,()=>api("proxy-unblock",{client_ip:r.client_ip}))) : "—"
   ]);
@@ -266,29 +267,51 @@ async function proxyView() {
   const connected=!!b.enabled && !p.stale && s.transport_healthy===true;
   const collecting=connected && s.capture_healthy===true && !!s.last_sent_utc;
   const matched=collecting && s.matched>0;
-  let page={results:s.results || [],total:(s.results || []).length,offset:0,limit:50}, queryError="";
+  const paused=!b.enabled && !!b.agent_url;
+  const requested=b.mode==="enforce" ? "Блокировки запрошены" : "Наблюдение";
+  const actual=!connected ? "Нет свежего подтверждения" : s.mode==="enforce" ? "Блокировки включены" : s.mode==="monitor" ? "Наблюдение" : "Режим неизвестен";
+  if(paused) actions.push(button("Возобновить наблюдение",async()=>{
+    await api("proxy-configure",{binding:{...b,enabled:true,mode:"monitor"}});
+    await render();
+  }));
+  const scope=connected ? s.binding_id || "" : "";
+  if(!scope || scope!==proxySelectionBinding) {
+    proxySelection.clear();
+    proxySelectionBinding=scope;
+    proxyFilter.offset=0;
+  }
+  const recent=connected ? s.results || [] : [];
+  let page={results:recent,total:recent.length,offset:0,limit:50}, queryError="";
   if(connected) {
     try {page=await api("proxy-results",proxyFilter);}
     catch(error){queryError="Поиск недоступен: проверьте связь и версию Linux-агента. Показаны последние полученные записи. " + error.message;}
   }
   if(b.enabled) {
     actions.push(button("Наблюдение",()=>api("proxy-configure",{binding:{...b,mode:"monitor"}})));
-    actions.push(button("Отключить обмен",()=>confirmAction("Отключить агент", "Новые события перестанут передаваться. Адреса самого прокси сохранят исключение из локальных блокировок.",()=>api("proxy-configure",{binding:{enabled:false}}))));
+    actions.push(button("Приостановить обмен",()=>confirmAction("Приостановить обмен", "Настройки и исключения прокси сохранятся. Передача событий и продление блокировок прекратятся. После возобновления потребуется подтвердить блокировки.",()=>api("proxy-configure",{binding:{enabled:false}}))));
     if(health && s.enforcement_allowed && b.mode!=="enforce") actions.push(button("Включить блокировки",()=>modal("Блокировки на прокси",[
       el("p",{},"Реальные доверенные IP должны быть внесены в белый список Linux-агента. Блокировки ограничены настроенным портом и действуют только при подтверждённом ACTIVE в Windows."),
       field("confirmation","Введите ENABLE PROXY BLOCKS","text","",{required:"required"})
     ],async data=>api("proxy-configure",{binding:{...b,mode:"enforce"},confirmation:data.get("confirmation")})),"primary"));
   }
   return [panel("Агент прокси · экспериментальная ветка",el("div",{},
-    el("p",{},badge(!b.enabled ? "Не подключён" : health ? "Связь и сбор работают" : "Нет свежего подтверждения",health ? "good" : "warn")),
-    el("p",{},b.enabled ? `${b.agent_url} · ${b.stream_id} → ${b.computer}` : "Сохраните файл .rdpg из мастера Linux и выберите «Подключить файлом»."),
-    phases[enrollment.state] ? el("p",{},phases[enrollment.state]) : null,
+    el("p",{},badge(paused ? "Обмен приостановлен" : !b.enabled ? "Не подключён" : s.waiting_for_guard ? "Ожидание восстановления ACTIVE" : health ? "Связь и сбор работают" : "Нет свежего подтверждения",health ? "good" : "warn")),
+    el("p",{},b.agent_url ? `${b.agent_url} · ${b.stream_id} → ${b.computer}` : "Сохраните файл .rdpg из мастера Linux и выберите «Подключить файлом»."),
+    phases[enrollment.state] && !(enrollment.state==="paired" && (connected || paused)) ? el("p",{},phases[enrollment.state]) : null,
     enrollment.error ? el("p",{class:"muted"},enrollment.error) : null,
     el("div",{},badge(connected ? "Linux: связь подтверждена" : "Linux: ожидаем связь",connected ? "good" : "warn")," ",
       badge(collecting ? "Обмен событиями подтверждён" : "События: ожидаем проверку",collecting ? "good" : "warn")," ",
       badge(matched ? "Реальные IP сопоставлены" : "Реальные IP: совпадений пока нет",matched ? "good" : "warn")),
-    el("p",{},`Режим: ${b.mode==="enforce" ? "Блокировки запрошены" : "Наблюдение"}. Совпадений: ${number(s.matched)}. Не сопоставлено: ${number(s.unresolved)}. Достигли порога: ${number(s.proposed)}. Применено блокировок: ${number(s.active_bans)}.`),
-    el("p",{class:"muted"},s.enforcement_allowed ? "Агент разрешает блокировки после локальной проверки." : "Автоблокировки закрыты до проверки на изолированном стенде. Здесь видны результаты наблюдения."),
+    b.enabled ? el("p",{},requested," · Windows ",connected ? s.outgoing_mode || "—" : "—"," · Linux ",
+      badge(actual,connected && s.mode==="enforce" ? "good" : "warn")) : null,
+    connected ? el("p",{},`Совпадений ${number(s.matched)}. Не сопоставлено ${number(s.unresolved)}. Достигли порога ${number(s.proposed)}. Применено блокировок ${number(s.active_bans)}.`) : null,
+    connected && s.deferred_bans ? el("p",{},badge(`Ожидают применения на Linux · ${number(s.deferred_bans)}`,"warn")) : null,
+    connected ? el("p",{class:"muted"},s.enforcement_allowed ? "Агент разрешает блокировки после локальной проверки." : "Автоблокировки закрыты до проверки на изолированном стенде. Здесь видны результаты наблюдения.") : null,
+    p.unblock_pending?.length ? el("p",{},"Ожидают подтверждения снятия · ",p.unblock_pending.join(", ")) : null,
+    p.unblock_failed?.length ? el("p",{},badge("Срок запросов истёк, проверьте адреса и повторите снятие","warn")," ",p.unblock_failed.join(", ")) : null,
+    s.unblock_error ? el("p",{},s.unblock_error) : null,
+    s.last_sent_utc ? el("p",{class:"muted"},"Последний успешный обмен · ",new Date(s.last_sent_utc).toLocaleString("ru-RU")) : null,
+    !s.error && s.last_error ? el("p",{class:"muted"},"Последний сбой · ",new Date(s.last_error_utc).toLocaleString("ru-RU")," · ",s.last_error) : null,
     el("p",{class:"muted"},`Адреса общей инфраструктуры: ${(p.relay_ips || []).join(", ") || "не заданы"}`),
     s.error ? el("p",{class:"muted"},s.error) : null),actions),
     ...proxyLists(page,labels,queryError)];

@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import time
 
-from .proxy_setup import discover_streams, run_command, regular_read, SetupError
+from .proxy_setup import atomic_write, discover_streams, run_command, regular_read, SetupError
 
 
 def managed(config):
@@ -18,17 +18,36 @@ def managed(config):
         return False
 
 
-def select_stream(config, streams):
+def select_stream(config, streams, *, pin_legacy=False):
+    expected = config.get("npm_stream_id", config["stream_id"])
+    pin = None
+    # Earlier named installations used the instance label for both protocol IDs.
+    # Only their original, acknowledged setup may bootstrap a missing numeric ID.
+    if "npm_stream_id" not in config and config.get("backend_id") == config["stream_id"]:
+        directory = Path(config["state_file"]).parent
+        if directory.parent.name == "instances" and directory.name == config["stream_id"]:
+            state = json.loads(regular_read(directory / "setup-state.json"))
+            if (state.get("schema") != "rdpguard.proxy-setup.v1" or state.get("status") != "paired"
+                    or state.get("windows_acknowledged") is not True or state.get("logging_active") is not True):
+                raise SetupError("Не подтверждена исходная привязка NPM")
+            pin = directory / "npm-stream-id"
+            expected = regular_read(pin).decode("ascii") if pin.exists() else None
     # A wildcard Docker publication is valid, but still bound to the exact approved port.
     selected = [s for s in streams if s.backend_ip == config["backend_ip"]
                 and s.backend_port == config["backend_port"] and s.container_port == config["listener_port"]
                 and str(s.data_path / "logs/rdpguard-stream-info.log") == config["nginx_log"]
-                and f"npm-{s.config_path.stem}-{s.container_port}" == config["stream_id"]
+                and (expected is None or f"npm-{s.config_path.stem}-{s.container_port}" == expected)
                 and any(host in (config["listener_ip"], "0.0.0.0") and port == config["listener_port"]
                         for host, port in s.bindings)]
     if len(selected) != 1:
         raise SetupError("Ожидание NPM: не найден единственный stream с прежними портом, backend и каталогом данных")
-    return selected[0]
+    stream = selected[0]
+    if expected is None:
+        if stream.container_id != state.get("container_id") or stream.namespace != config["nginx_pid_namespace"]:
+            raise SetupError("Для старой привязки после замены контейнера требуется проверка npm_stream_id")
+        if pin_legacy:
+            atomic_write(pin, f"npm-{stream.config_path.stem}-{stream.container_port}".encode("ascii"))
+    return stream
 
 
 class NpmRecovery:
@@ -43,6 +62,6 @@ class NpmRecovery:
                 self.last_ntp_request = time.monotonic()
                 self.runner(["timedatectl", "set-ntp", "true"])
             raise SetupError("Ожидание синхронизации времени Linux (NTP)")
-        stream = select_stream(self.config, discover_streams(self.runner))
+        stream = select_stream(self.config, discover_streams(self.runner), pin_legacy=True)
         return dict(self.config, nginx_pid_namespace=stream.namespace,
                     nginx_utc_offset_minutes=stream.utc_offset_minutes)
