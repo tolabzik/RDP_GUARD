@@ -1,6 +1,6 @@
 # RDP Guard
 
-**Текущий выпуск: [1.1.0-rc.4](https://github.com/tolabzik/RDP_GUARD/releases/tag/v1.1.0-rc.4), предварительный, из `main`.**
+**[RDP Guard 1.1.0-rc.5](https://github.com/tolabzik/RDP_GUARD/releases/tag/v1.1.0-rc.5) — предварительный выпуск из `main`.**
 
 RDP Guard собирает события входа Windows и блокирует адреса, с которых подбирают
 пароли. Веб-панель работает на самом Windows-сервере: **http://127.0.0.1:8787**.
@@ -20,13 +20,18 @@ RDP Guard собирает события входа Windows и блокируе
 
 ## Скачать
 
+В rc.5 исправлено восстановление защиты после перезагрузки Windows и перезапуска
+NPM. При обновлении существующей связки сначала обновите Linux, затем запустите
+`Update.ps1` на Windows. [Один раз включите и подтвердите ACTIVE](docs/RECOVERY.md).
+Сохранённую привязку повторно импортировать не нужно.
+
 | Пакет | Скачать | Проверка |
 |---|---|---|
-| Windows x64 | [ZIP](https://github.com/tolabzik/RDP_GUARD/releases/download/v1.1.0-rc.4/RDPGuard-1.1.0-rc.4-win-x64.zip) | [SHA256](https://github.com/tolabzik/RDP_GUARD/releases/download/v1.1.0-rc.4/RDPGuard-1.1.0-rc.4-win-x64.zip.sha256) |
-| Ubuntu 24.04 amd64 | [.deb](https://github.com/tolabzik/RDP_GUARD/releases/download/v1.1.0-rc.4/rdpguard-proxy_1.1.0-rc.4_amd64.deb) | [SHA256](https://github.com/tolabzik/RDP_GUARD/releases/download/v1.1.0-rc.4/rdpguard-proxy_1.1.0-rc.4_amd64.deb.sha256) |
+| Windows x64 | [ZIP](https://github.com/tolabzik/RDP_GUARD/releases/download/v1.1.0-rc.5/RDPGuard-1.1.0-rc.5-win-x64.zip) | [SHA256](https://github.com/tolabzik/RDP_GUARD/releases/download/v1.1.0-rc.5/RDPGuard-1.1.0-rc.5-win-x64.zip.sha256) |
+| Ubuntu 24.04 amd64 | [.deb](https://github.com/tolabzik/RDP_GUARD/releases/download/v1.1.0-rc.5/rdpguard-proxy_1.1.0-rc.5_amd64.deb) | [SHA256](https://github.com/tolabzik/RDP_GUARD/releases/download/v1.1.0-rc.5/rdpguard-proxy_1.1.0-rc.5_amd64.deb.sha256) |
 
-[Все файлы релиза](https://github.com/tolabzik/RDP_GUARD/releases/tag/v1.1.0-rc.4) ·
-[Изменения rc.4](docs/RELEASE_NOTES.md) · [Подробная установка](docs/PROXY_SETUP.md).
+[Все файлы релиза](https://github.com/tolabzik/RDP_GUARD/releases/tag/v1.1.0-rc.5) ·
+[Изменения rc.5](docs/RELEASE_NOTES.md) · [Подробная установка](docs/PROXY_SETUP.md).
 Для скачивания вход в GitHub не нужен. Windows ZIP включает приложение и скрипты:
 Python на сервер ставить и EXE самостоятельно собирать не требуется.
 Бинарники пока без Authenticode-подписи.
@@ -36,7 +41,7 @@ Python на сервер ставить и EXE самостоятельно со
 На Linux с уже работающим NPM в Docker, в интерактивной SSH-консоли выполните:
 
 ```bash
-(set -e; rdp_installer=$(mktemp); trap 'rm -f "$rdp_installer"' EXIT; curl -fL --proto '=https' --tlsv1.2 'https://github.com/tolabzik/RDP_GUARD/releases/download/v1.1.0-rc.4/Install-ProxyRelease.sh' -o "$rdp_installer"; bash "$rdp_installer")
+(set -e; rdp_installer=$(mktemp); trap 'rm -f "$rdp_installer"' EXIT; curl -fL --proto '=https' --tlsv1.2 'https://github.com/tolabzik/RDP_GUARD/releases/download/v1.1.0-rc.5/Install-ProxyRelease.sh' -o "$rdp_installer"; bash "$rdp_installer")
 ```
 
 Нужны **Ubuntu 24.04 amd64**, `curl`, доступ к репозиториям и права root/`sudo`.
@@ -95,8 +100,8 @@ sudo journalctl -u rdpguard-proxy@accounting.service -n 40 --no-pager
 тот же клиентский IP не блокируется автоматически. Журнал NPM и его ротация
 общие; отключение одного узла сохраняет их для остальных.
 
-Протокол Windows не изменён: существующий Windows `1.1.0-rc.2` совместим.
 Для добавления второго узла обновлять первый Windows необязательно.
+Чтобы получить все исправления rc.5, обновите обе стороны каждой привязки.
 [Имена, каталоги, обновление и удаление узлов](docs/PROXY_MULTI_INSTANCE.md).
 
 ## Установить или обновить Windows
@@ -166,8 +171,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Update.ps1"
 - UDP, IPv6 и дополнительный NAT, меняющий peer IP/порт после Linux, не добавлены
   в поддерживаемую схему мастера. Каждый агент самостоятельно читает журнал и
   conntrack; большое количество узлов требует нагрузочной проверки.
-- При пересоздании NPM может измениться PID namespace. Агент прекращает доверять
-  наблюдению до проверки и восстановления привязки; автоматической миграции нет.
+- После перезапуска NPM агент проверяет поток, порт, целевой сервер и каталог данных.
+  Если привязку нельзя подтвердить, блокировки ждут [проверки](docs/RECOVERY.md).
 - Обновление не меняет порт RDP, существующие разрешающие правила Windows или аудит.
   Общий IP прокси и реальные административные IP выполняют разные роли.
 - Удаление через `unconfigure --instance ИМЯ` сохраняет ключи и базы. Общий INFO
