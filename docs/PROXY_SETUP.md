@@ -3,17 +3,22 @@
 Начиная с `1.1.0-rc.3`, один Linux-пакет обслуживает несколько Windows через
 отдельные экземпляры служб. [Добавление второго узла](PROXY_MULTI_INSTANCE.md).
 
-Выпуск **1.1.0-rc.4**, пакет для **Ubuntu 24.04 amd64** с уже работающим
+Выпуск **1.1.0-rc.5**, пакет для **Ubuntu 24.04 amd64** с уже работающим
 Nginx Proxy Manager в Docker. Пакет содержит приложение и его Python-библиотеки;
 `apt` устанавливает системные зависимости. Вручную создавать venv или запускать
 pip на сервере не требуется. Начальный режим интеграции — наблюдение;
 новые привязки получают `enforcement_validated=false` до проверки их схемы.
 Обновление сохраняет уже установленное разрешение блокировок для существующих узлов.
 
+**Если узлы уже связаны**, сначала обновите Linux командой из шага 2, затем
+выполните `Update.ps1` из шага 1 на Windows. Включите ACTIVE, переподключитесь
+по RDP и подтвердите доступ. При сохранённой привязке мастер и новый файл
+`.rdpg` не нужны. [Проверка после обновления](RECOVERY.md).
+
 ## 1. Подготовить Windows
 
-Скачайте [Windows ZIP](https://github.com/tolabzik/RDP_GUARD/releases/download/v1.1.0-rc.4/RDPGuard-1.1.0-rc.4-win-x64.zip)
-и [его SHA256](https://github.com/tolabzik/RDP_GUARD/releases/download/v1.1.0-rc.4/RDPGuard-1.1.0-rc.4-win-x64.zip.sha256).
+Скачайте [Windows ZIP](https://github.com/tolabzik/RDP_GUARD/releases/download/v1.1.0-rc.5/RDPGuard-1.1.0-rc.5-win-x64.zip)
+и [его SHA256](https://github.com/tolabzik/RDP_GUARD/releases/download/v1.1.0-rc.5/RDPGuard-1.1.0-rc.5-win-x64.zip.sha256).
 Проверьте хеш командой `Get-FileHash` и распакуйте ZIP полностью.
 Из распакованной папки в PowerShell администратора:
 
@@ -38,7 +43,7 @@ Server 2012 R2 пока не подтверждён.
 `curl`, доступ к GitHub и репозиториям Ubuntu, root либо права `sudo`:
 
 ```bash
-(set -e; rdp_installer=$(mktemp); trap 'rm -f "$rdp_installer"' EXIT; curl -fL --proto '=https' --tlsv1.2 'https://github.com/tolabzik/RDP_GUARD/releases/download/v1.1.0-rc.4/Install-ProxyRelease.sh' -o "$rdp_installer"; bash "$rdp_installer")
+(set -e; rdp_installer=$(mktemp); trap 'rm -f "$rdp_installer"' EXIT; curl -fL --proto '=https' --tlsv1.2 'https://github.com/tolabzik/RDP_GUARD/releases/download/v1.1.0-rc.5/Install-ProxyRelease.sh' -o "$rdp_installer"; bash "$rdp_installer")
 ```
 
 Установщик конкретного релиза скачивает `.deb` и `.sha256`, сверяет SHA256,
@@ -46,18 +51,18 @@ Server 2012 R2 пока не подтверждён.
 Он сохраняет интерактивный ввод: не запускайте установщик через `curl | bash`.
 При существующей конфигурации выполняется обновление без повторной привязки.
 
-Для ручной установки скачайте [.deb](https://github.com/tolabzik/RDP_GUARD/releases/download/v1.1.0-rc.4/rdpguard-proxy_1.1.0-rc.4_amd64.deb)
-и [SHA256](https://github.com/tolabzik/RDP_GUARD/releases/download/v1.1.0-rc.4/rdpguard-proxy_1.1.0-rc.4_amd64.deb.sha256)
+Для ручной установки скачайте [.deb](https://github.com/tolabzik/RDP_GUARD/releases/download/v1.1.0-rc.5/rdpguard-proxy_1.1.0-rc.5_amd64.deb)
+и [SHA256](https://github.com/tolabzik/RDP_GUARD/releases/download/v1.1.0-rc.5/rdpguard-proxy_1.1.0-rc.5_amd64.deb.sha256)
 в один каталог, затем:
 
 ```sh
-sha256sum -c rdpguard-proxy_1.1.0-rc.4_amd64.deb.sha256 && \
-  sudo apt install ./rdpguard-proxy_1.1.0-rc.4_amd64.deb && \
+sha256sum -c rdpguard-proxy_1.1.0-rc.5_amd64.deb.sha256 && \
+  sudo apt install ./rdpguard-proxy_1.1.0-rc.5_amd64.deb && \
   sudo rdpguard-proxy setup
 ```
 
 Переходите к установке только при результате `OK` проверки SHA256. Имя файла
-содержит `1.1.0-rc.4`; внутри Debian-пакета версия записана как `1.1.0~rc4`
+содержит `1.1.0-rc.5`; внутри Debian-пакета версия записана как `1.1.0~rc5`
 для правильного порядка обновлений в `apt`.
 
 ## 3. Пройти мастер и импортировать файл
@@ -119,12 +124,11 @@ whitelist независимы от Windows whitelist. У новой привя�
 
 `rdpguard-proxy status` показывает состояние службы; `rdpguard-proxy doctor`
 проверяет конфигурацию и доступность локальных компонентов без изменений.
-PID namespace закреплён за выбранным контейнером. Перезапуск/пересоздание NPM
-может сменить его: агент в этом случае прекращает доверять наблюдению, а
-`doctor` показывает несовпадение. Автоматической перепривязки в этой версии нет;
-нужны сверка контейнера/scope, обновление namespace в конфигурации и перезапуск
-агента. Ротация тоже закреплена за полным ID контейнера; при его замене нужно
-проверить и обновить её цель. До восстановления наблюдения блокировки недоступны.
+После перезапуска NPM агент принимает новый PID namespace только при совпадении
+номера потока, входного порта, целевого сервера и каталога данных. Старым
+именованным экземплярам при смене контейнера до обновления может потребоваться
+[ручная проверка привязки](RECOVERY.md). Ротация журналов привязана к полному ID
+контейнера. При замене контейнера проверьте и при необходимости обновите её цель.
 
 При обновлении пакета конфигурация, ключи и SQLite сохраняются. Ранее работавшие службы
 останавливаются на время замены и запускаются вновь; остановленные экземпляры не
@@ -158,5 +162,5 @@ Linux DNAT/nftables harness эту сквозную проверку не зам
 
 ## Ежедневное выключение серверов
 
-После обновления до rc.4 один раз подтвердите ACTIVE. Службы, синхронизация и обмен
+После обновления до rc.5 один раз подтвердите ACTIVE. Службы, синхронизация и обмен
 восстанавливаются автоматически; подробности и проверка — в [RECOVERY.md](RECOVERY.md).
